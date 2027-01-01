@@ -557,17 +557,24 @@
       sessionId = `v_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     }
 
+    let sentFirstVisit = false;
     async function pingVisitors() {
       if (document.visibilityState === 'hidden') return;
       try {
         const res = await fetch('/api/visitors/ping', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId }),
+          body: JSON.stringify({
+            sessionId,
+            page: window.location.pathname || '/',
+            referrer: document.referrer || '',
+            isNew: !sentFirstVisit,
+          }),
         });
         if (!res.ok) return;
         const stats = await res.json();
         if (stats && stats.ok) {
+          sentFirstVisit = true;
           onlineCountEl.textContent = String(stats.online);
           todayCountEl.textContent = String(stats.today);
           totalCountEl.textContent = String(stats.total);

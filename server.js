@@ -71,6 +71,7 @@ app.get('/robots.txt', (req, res) => {
       'User-agent: *',
       'Allow: /',
       'Disallow: /api/',
+      'Disallow: /analytics',
       '',
       `Sitemap: ${baseUrl}/sitemap.xml`,
       '',
@@ -186,29 +187,60 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'tiktok-downloader' });
 });
 
-// Real-time privacy-friendly visitor tracker (deduplicated per tab sessionId, zero fake counts)
-const ACTIVE_TTL_MS = 50_000;
-const activeVisitors = new Map(); // sessionId -> lastSeen timestamp
-const seenToday = new Set(); // unique sessionIds for current WIB date
-const seenTotal = new Set(); // unique sessionIds seen by this server instance
-let currentWibDate = getWibDateKey();
+// Global Permanent Realtime Visitor Analytics (Upstash Redis / Vercel KV REST API)
+// Automatically uses KV_REST_API_URL + KV_REST_API_TOKEN or UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN.
+// All keys use the "tiksnap:" prefix so it safely shares the same Upstash Redis DB with other projects.
+const ONLINE_TTL_MS = 60_000;
+const MAX_RECENT_EVENTS = 25;
+const REDIS_PREFIX = 'tiksnap:stats:';
 
-function getWibDateKey() {
-  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+function getRedisConfig() {
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const token = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  if (!url || !token) return null;
+  return { url, token };
 }
 
-function pruneVisitors() {
-  const now = Date.now();
-  for (const [id, lastSeen] of activeVisitors.entries()) {
-    if (now - lastSeen > ACTIVE_TTL_MS) {
-      activeVisitors.delete(id);
-    }
+async function redisPipeline(cfg, commands) {
+  const res = await fetch(`${cfg.url}/pipeline`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(commands),
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!res.ok) throw new Error(`REDIS_${res.status}`);
+  return res.json();
+}
+
+function getWibParts(ts = Date.now()) {
+  const wib = new Date(ts + 7 * 60 * 60 * 1000);
+  const yyyy = wib.getUTCFullYear();
+  const mm = String(wib.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(wib.getUTCDate()).padStart(2, '0');
+  const hh = String(wib.getUTCHours()).padStart(2, '0');
+  const mi = String(wib.getUTCMinutes()).padStart(2, '0');
+  const ss = String(wib.getUTCSeconds()).padStart(2, '0');
+  return {
+    day: `${yyyy}-${mm}-${dd}`,
+    month: `${yyyy}-${mm}`,
+    year: `${yyyy}`,
+    hour: hh,
+    timeLabel: `${hh}:${mi}:${ss} WIB`,
+  };
+}
+
+function arrToNumMap(arr) {
+  const out = {};
+  if (!Array.isArray(arr)) return out;
+  for (let i = 0; i < arr.length - 1; i += 2) {
+    out[String(arr[i])] = Number(arr[i + 1]) || 0;
   }
-  const today = getWibDateKey();
-  if (today !== currentWibDate) {
-    currentWibDate = today;
-    seenToday.clear();
-  }
+  return out;
 }
 
 function sanitizeSessionId(raw) {
@@ -217,33 +249,278 @@ function sanitizeSessionId(raw) {
   return /^[a-zA-Z0-9_-]{8,80}$/.test(cleaned) ? cleaned : null;
 }
 
-app.post('/api/visitors/ping', (req, res) => {
-  pruneVisitors();
-  const sessionId = sanitizeSessionId(req.body?.sessionId);
-  if (sessionId) {
-    activeVisitors.set(sessionId, Date.now());
-    seenToday.add(sessionId);
-    seenTotal.add(sessionId);
-    // Keep memory bounded on very high traffic
-    if (seenTotal.size > 50_000) {
-      const first = seenTotal.values().next().value;
-      seenTotal.delete(first);
+function normalizePagePath(raw) {
+  let p = String(raw || '/').split('?')[0].split('#')[0].trim();
+  p = p.replace(/[^a-zA-Z0-9._/-]/g, '');
+  if (!p.startsWith('/')) p = '/' + p;
+  if (p === '/index.html' || p === '') return '/';
+  return p.slice(0, 60);
+}
+
+function detectDevice(ua) {
+  const s = String(ua || '').toLowerCase();
+  if (/ipad|tablet|playbook|silk/.test(s)) return 'Tablet';
+  if (/mobile|iphone|ipod|android|blackberry|opera mini|iemobile/.test(s)) return 'HP / Mobile';
+  return 'Laptop / PC';
+}
+
+function classifyReferrer(rawRef) {
+  const r = String(rawRef || '').toLowerCase();
+  if (!r) return 'Langsung';
+  if (r.includes('google.')) return 'Google Search';
+  if (r.includes('whatsapp') || r.includes('wa.me')) return 'WhatsApp';
+  if (r.includes('instagram')) return 'Instagram';
+  if (r.includes('tiktok')) return 'TikTok';
+  if (r.includes('facebook') || r.includes('fb.')) return 'Facebook';
+  if (r.includes('t.co') || r.includes('twitter') || r.includes('x.com')) return 'X / Twitter';
+  if (r.includes('tiksnap.my.id') || r.includes('vercel.app')) return 'Internal';
+  return 'Lainnya';
+}
+
+function getCountryCode(req) {
+  const header = req.get('x-vercel-ip-country') || req.get('cf-ipcountry') || '';
+  const code = header.trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(code) ? code : '';
+}
+
+function incMap(obj, key) {
+  obj[key] = (obj[key] || 0) + 1;
+}
+
+// Fallback warm-memory store (used only when Upstash Redis env vars are not configured yet)
+const memStore = globalThis.__TIKSNAP_ANALYTICS__ || {
+  total: 0,
+  daily: {},
+  monthly: {},
+  yearly: {},
+  hourlyByDay: {},
+  pages: {},
+  devices: {},
+  referrers: {},
+  countries: {},
+  online: new Map(), // sessionId -> lastSeen
+  seenSessions: new Set(),
+  recent: [],
+};
+globalThis.__TIKSNAP_ANALYTICS__ = memStore;
+
+function pruneMemOnline(now = Date.now()) {
+  for (const [id, ts] of memStore.online.entries()) {
+    if (now - ts > ONLINE_TTL_MS) memStore.online.delete(id);
+  }
+}
+
+async function recordVisitorPing(req, { sessionId, page, referrer, isNew }) {
+  const now = Date.now();
+  const wib = getWibParts(now);
+  const cleanPage = normalizePagePath(page);
+  const device = detectDevice(req.get('user-agent'));
+  const refSource = classifyReferrer(referrer);
+  const country = getCountryCode(req) || 'ID';
+  const cfg = getRedisConfig();
+
+  if (cfg) {
+    try {
+      const checkSeen = isNew !== false && sessionId;
+      let shouldCountVisit = false;
+
+      if (checkSeen) {
+        const seenRes = await redisPipeline(cfg, [
+          ['SADD', `${REDIS_PREFIX}seen:${wib.day}`, sessionId],
+          ['EXPIRE', `${REDIS_PREFIX}seen:${wib.day}`, 60 * 60 * 24 * 3],
+        ]);
+        shouldCountVisit = Number(seenRes?.[0]?.result) === 1;
+      }
+
+      const cmds = [
+        ['ZADD', `${REDIS_PREFIX}online`, String(now), sessionId || `anon_${now}`],
+        ['ZREMRANGEBYSCORE', `${REDIS_PREFIX}online`, '-inf', String(now - ONLINE_TTL_MS)],
+      ];
+
+      if (shouldCountVisit) {
+        const event = JSON.stringify({
+          page: cleanPage,
+          device,
+          ref: refSource,
+          country,
+          ts: now,
+        });
+        cmds.push(
+          ['INCR', `${REDIS_PREFIX}total`],
+          ['HINCRBY', `${REDIS_PREFIX}daily`, wib.day, '1'],
+          ['HINCRBY', `${REDIS_PREFIX}monthly`, wib.month, '1'],
+          ['HINCRBY', `${REDIS_PREFIX}yearly`, wib.year, '1'],
+          ['HINCRBY', `${REDIS_PREFIX}hourly:${wib.day}`, wib.hour, '1'],
+          ['EXPIRE', `${REDIS_PREFIX}hourly:${wib.day}`, 60 * 60 * 24 * 7],
+          ['HINCRBY', `${REDIS_PREFIX}pages`, cleanPage, '1'],
+          ['HINCRBY', `${REDIS_PREFIX}devices`, device, '1'],
+          ['HINCRBY', `${REDIS_PREFIX}refs`, refSource, '1'],
+          ['HINCRBY', `${REDIS_PREFIX}countries`, country, '1'],
+          ['LPUSH', `${REDIS_PREFIX}recent`, event],
+          ['LTRIM', `${REDIS_PREFIX}recent`, '0', String(MAX_RECENT_EVENTS - 1)]
+        );
+      }
+
+      cmds.push(
+        ['ZCARD', `${REDIS_PREFIX}online`],
+        ['GET', `${REDIS_PREFIX}total`],
+        ['HGET', `${REDIS_PREFIX}daily`, wib.day]
+      );
+
+      const results = await redisPipeline(cfg, cmds);
+      const len = results.length;
+      return {
+        ok: true,
+        persistent: true,
+        online: Number(results[len - 3]?.result) || 0,
+        total: Number(results[len - 2]?.result) || 0,
+        today: Number(results[len - 1]?.result) || 0,
+      };
+    } catch (err) {
+      console.error('[analytics] Redis write error, falling back to memory:', err.message);
     }
   }
-  res.json({
+
+  // Warm-memory fallback
+  pruneMemOnline(now);
+  if (sessionId) {
+    memStore.online.set(sessionId, now);
+    const seenKey = `${wib.day}:${sessionId}`;
+    if (isNew !== false && !memStore.seenSessions.has(seenKey)) {
+      memStore.seenSessions.add(seenKey);
+      if (memStore.seenSessions.size > 20_000) {
+        memStore.seenSessions.delete(memStore.seenSessions.values().next().value);
+      }
+      memStore.total += 1;
+      incMap(memStore.daily, wib.day);
+      incMap(memStore.monthly, wib.month);
+      incMap(memStore.yearly, wib.year);
+      if (!memStore.hourlyByDay[wib.day]) memStore.hourlyByDay[wib.day] = {};
+      incMap(memStore.hourlyByDay[wib.day], wib.hour);
+      incMap(memStore.pages, cleanPage);
+      incMap(memStore.devices, device);
+      incMap(memStore.referrers, refSource);
+      incMap(memStore.countries, country);
+      memStore.recent.unshift({ page: cleanPage, device, ref: refSource, country, ts: now });
+      if (memStore.recent.length > MAX_RECENT_EVENTS) {
+        memStore.recent.length = MAX_RECENT_EVENTS;
+      }
+    }
+  }
+
+  return {
     ok: true,
-    online: activeVisitors.size,
-    today: seenToday.size,
-    total: seenTotal.size,
+    persistent: false,
+    online: memStore.online.size,
+    today: memStore.daily[wib.day] || 0,
+    total: memStore.total,
+  };
+}
+
+app.post('/api/visitors/ping', async (req, res) => {
+  const sessionId = sanitizeSessionId(req.body?.sessionId);
+  const data = await recordVisitorPing(req, {
+    sessionId,
+    page: req.body?.page || '/',
+    referrer: req.body?.referrer || '',
+    isNew: req.body?.isNew,
   });
+  res.json(data);
 });
 
-app.post('/api/visitors/leave', (req, res) => {
+app.post('/api/visitors/leave', async (req, res) => {
   const sessionId = sanitizeSessionId(req.body?.sessionId);
   if (sessionId) {
-    activeVisitors.delete(sessionId);
+    const cfg = getRedisConfig();
+    if (cfg) {
+      try {
+        await redisPipeline(cfg, [['ZREM', `${REDIS_PREFIX}online`, sessionId]]);
+      } catch {}
+    }
+    memStore.online.delete(sessionId);
   }
   res.status(204).end();
+});
+
+app.get('/api/analytics', async (_req, res) => {
+  const now = Date.now();
+  const wib = getWibParts(now);
+  const cfg = getRedisConfig();
+
+  if (cfg) {
+    try {
+      const results = await redisPipeline(cfg, [
+        ['ZREMRANGEBYSCORE', `${REDIS_PREFIX}online`, '-inf', String(now - ONLINE_TTL_MS)],
+        ['ZCARD', `${REDIS_PREFIX}online`],
+        ['GET', `${REDIS_PREFIX}total`],
+        ['HGETALL', `${REDIS_PREFIX}daily`],
+        ['HGETALL', `${REDIS_PREFIX}monthly`],
+        ['HGETALL', `${REDIS_PREFIX}yearly`],
+        ['HGETALL', `${REDIS_PREFIX}hourly:${wib.day}`],
+        ['HGETALL', `${REDIS_PREFIX}pages`],
+        ['HGETALL', `${REDIS_PREFIX}devices`],
+        ['HGETALL', `${REDIS_PREFIX}refs`],
+        ['HGETALL', `${REDIS_PREFIX}countries`],
+        ['LRANGE', `${REDIS_PREFIX}recent`, '0', String(MAX_RECENT_EVENTS - 1)],
+      ]);
+
+      const rawRecent = Array.isArray(results[11]?.result) ? results[11].result : [];
+      const recent = rawRecent
+        .map((item) => {
+          try {
+            return JSON.parse(item);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+
+      const daily = arrToNumMap(results[3]?.result);
+
+      return res.json({
+        ok: true,
+        persistent: true,
+        mode: 'global_upstash',
+        updatedAt: wib.timeLabel,
+        todayKey: wib.day,
+        online: Number(results[1]?.result) || 0,
+        total: Number(results[2]?.result) || 0,
+        today: daily[wib.day] || 0,
+        daily,
+        monthly: arrToNumMap(results[4]?.result),
+        yearly: arrToNumMap(results[5]?.result),
+        hourly: arrToNumMap(results[6]?.result),
+        pages: arrToNumMap(results[7]?.result),
+        devices: arrToNumMap(results[8]?.result),
+        referrers: arrToNumMap(results[9]?.result),
+        countries: arrToNumMap(results[10]?.result),
+        recent,
+      });
+    } catch (err) {
+      console.error('[api/analytics] Redis read error:', err.message);
+    }
+  }
+
+  pruneMemOnline(now);
+  return res.json({
+    ok: true,
+    persistent: false,
+    mode: 'memory_fallback',
+    updatedAt: wib.timeLabel,
+    todayKey: wib.day,
+    online: memStore.online.size,
+    total: memStore.total,
+    today: memStore.daily[wib.day] || 0,
+    daily: { ...memStore.daily },
+    monthly: { ...memStore.monthly },
+    yearly: { ...memStore.yearly },
+    hourly: { ...(memStore.hourlyByDay[wib.day] || {}) },
+    pages: { ...memStore.pages },
+    devices: { ...memStore.devices },
+    referrers: { ...memStore.referrers },
+    countries: { ...memStore.countries },
+    recent: [...memStore.recent],
+  });
 });
 
 app.post('/api/fetch', apiRateLimit, async (req, res) => {
