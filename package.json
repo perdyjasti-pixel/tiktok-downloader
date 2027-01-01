@@ -1,0 +1,16 @@
+{
+  "name": "tiksnap",
+  "version": "1.0.0",
+  "description": "Download video TikTok tanpa watermark HD, MP3 audio, dan slideshow foto dengan cepat dan tampilan modern.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
