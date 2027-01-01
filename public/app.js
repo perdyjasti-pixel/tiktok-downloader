@@ -534,4 +534,64 @@
   // Initial render
   renderHistory();
   syncClearButton();
+
+  // Real-time visitor counter (deduplicated per tab, pauses when tab hidden)
+  const liveVisitorsBar = document.getElementById('liveVisitorsBar');
+  const onlineCountEl = document.getElementById('onlineCount');
+  const todayCountEl = document.getElementById('todayCount');
+  const totalCountEl = document.getElementById('totalCount');
+
+  if (liveVisitorsBar && onlineCountEl && todayCountEl && totalCountEl) {
+    const SESSION_KEY = 'tiktok_downloader_sid_v1';
+    let sessionId = '';
+    try {
+      sessionId = sessionStorage.getItem(SESSION_KEY) || '';
+      if (!sessionId) {
+        sessionId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `v_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        sessionStorage.setItem(SESSION_KEY, sessionId);
+      }
+    } catch {
+      sessionId = `v_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+
+    async function pingVisitors() {
+      if (document.visibilityState === 'hidden') return;
+      try {
+        const res = await fetch('/api/visitors/ping', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId }),
+        });
+        if (!res.ok) return;
+        const stats = await res.json();
+        if (stats && stats.ok) {
+          onlineCountEl.textContent = String(stats.online);
+          todayCountEl.textContent = String(stats.today);
+          totalCountEl.textContent = String(stats.total);
+          liveVisitorsBar.classList.remove('hidden');
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    }
+
+    pingVisitors();
+    setInterval(pingVisitors, 30_000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') pingVisitors();
+    });
+    window.addEventListener('pagehide', () => {
+      try {
+        if (navigator.sendBeacon) {
+          const blob = new Blob([JSON.stringify({ sessionId })], {
+            type: 'application/json',
+          });
+          navigator.sendBeacon('/api/visitors/leave', blob);
+        }
+      } catch {}
+    });
+  }
 })();

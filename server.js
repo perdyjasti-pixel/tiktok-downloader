@@ -186,6 +186,66 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'tiktok-downloader' });
 });
 
+// Real-time privacy-friendly visitor tracker (deduplicated per tab sessionId, zero fake counts)
+const ACTIVE_TTL_MS = 50_000;
+const activeVisitors = new Map(); // sessionId -> lastSeen timestamp
+const seenToday = new Set(); // unique sessionIds for current WIB date
+const seenTotal = new Set(); // unique sessionIds seen by this server instance
+let currentWibDate = getWibDateKey();
+
+function getWibDateKey() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+}
+
+function pruneVisitors() {
+  const now = Date.now();
+  for (const [id, lastSeen] of activeVisitors.entries()) {
+    if (now - lastSeen > ACTIVE_TTL_MS) {
+      activeVisitors.delete(id);
+    }
+  }
+  const today = getWibDateKey();
+  if (today !== currentWibDate) {
+    currentWibDate = today;
+    seenToday.clear();
+  }
+}
+
+function sanitizeSessionId(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().slice(0, 80);
+  return /^[a-zA-Z0-9_-]{8,80}$/.test(cleaned) ? cleaned : null;
+}
+
+app.post('/api/visitors/ping', (req, res) => {
+  pruneVisitors();
+  const sessionId = sanitizeSessionId(req.body?.sessionId);
+  if (sessionId) {
+    activeVisitors.set(sessionId, Date.now());
+    seenToday.add(sessionId);
+    seenTotal.add(sessionId);
+    // Keep memory bounded on very high traffic
+    if (seenTotal.size > 50_000) {
+      const first = seenTotal.values().next().value;
+      seenTotal.delete(first);
+    }
+  }
+  res.json({
+    ok: true,
+    online: activeVisitors.size,
+    today: seenToday.size,
+    total: seenTotal.size,
+  });
+});
+
+app.post('/api/visitors/leave', (req, res) => {
+  const sessionId = sanitizeSessionId(req.body?.sessionId);
+  if (sessionId) {
+    activeVisitors.delete(sessionId);
+  }
+  res.status(204).end();
+});
+
 app.post('/api/fetch', apiRateLimit, async (req, res) => {
   const rawUrl = req.body?.url;
   const cleanUrl = extractTikTokUrl(rawUrl);
